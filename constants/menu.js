@@ -15,3 +15,19 @@ export const MENU_STATUS = {
 };
 
 export const MAX_MENU_IMAGES = 3;
+
+export const MENU_AVAILABILITY_ACTIONS = {
+    DEACTIVATE: "deactivate",
+    RESUBMIT: "resubmit",
+};
+
+export const MENU_REVIEW_ACTIONS = {
+    APPROVE: "approve",
+    REJECT: "reject",
+};
+
+export const MENU_SORT_OPTIONS = {
+    NEWEST: "newest",
+    PRICE_ASC: "price-asc",
+    PRICE_DESC: "price-desc",
+};

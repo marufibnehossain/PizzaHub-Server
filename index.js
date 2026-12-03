@@ -4,10 +4,14 @@ import "dotenv/config";
 import cors from "cors";
 import { verifyToken } from "./middlewares/verifyToken.js";
 import { verifyRole } from "./middlewares/verifyRole.js";
-import { MENU_STATUS } from "./constants/menu.js";
+import { MENU_STATUS, MENU_AVAILABILITY_ACTIONS, MENU_REVIEW_ACTIONS, MENU_SORT_OPTIONS } from "./constants/menu.js";
 import { validateMenuItem } from "./utils/validateMenuItem.js";
 import { SUBSCRIPTION_PLANS, FREE_MENU_ITEM_LIMIT } from "./constants/subscription.js";
 import { getEffectiveSubscription } from "./utils/getEffectiveSubscription.js";
+import { attachVendorInfo } from "./utils/attachVendorInfo.js";
+import { validateMenuItemQuery } from "./utils/validateMenuItemQuery.js";
+import { escapeRegex } from "./utils/escapeRegex.js";
+import { preparePublicMenuItems } from "./utils/preparePublicMenuItems.js";
 
 const app = express();
 
@@ -168,7 +172,48 @@ app.get("/menu-items/my-items", verifyToken, verifyVendor, async (req, res) => {
   }
 });
 
-// Update a vendor's menu item
+app.get("/menu-items/:id/vendor", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const vendorId = req.user.sub;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    const query = {
+      _id: new ObjectId(id),
+      vendorId: vendorId,
+    };
+
+    const menuItem = await menuItemsCollection.findOne(query);
+
+    if (!menuItem) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Menu item retrieved successfully.",
+      data: menuItem,
+    });
+
+  } catch (error) {
+    console.error("Get single menu item error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve menu item.",
+    });
+  }
+});
+
 app.patch("/menu-items/:id", verifyToken, verifyVendor, async (req, res) => {
   try {
     const id = req.params.id;
@@ -313,7 +358,153 @@ app.patch("/menu-items/:id", verifyToken, verifyVendor, async (req, res) => {
   }
 });
 
-// Delete a vendor's menu item
+app.patch("/menu-items/:id/availability", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const id = req.params.id;
+    const vendorId = req.user.sub;
+    const action = req.body?.action;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    if (action !== MENU_AVAILABILITY_ACTIONS.DEACTIVATE && action !== MENU_AVAILABILITY_ACTIONS.RESUBMIT) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid availability action.",
+      });
+    }
+
+    const query = {
+      _id: new ObjectId(id),
+      vendorId: vendorId,
+    };
+
+    const menuItem = await menuItemsCollection.findOne(query);
+
+    if (!menuItem) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found.",
+      });
+    }
+
+    let newStatus;
+    let message;
+
+    if (action === MENU_AVAILABILITY_ACTIONS.DEACTIVATE) {
+      if (menuItem.status !== MENU_STATUS.APPROVED && menuItem.status !== MENU_STATUS.PENDING) {
+        return res.status(400).json({
+          success: false,
+          message: "This menu item cannot be deactivated.",
+        });
+      }
+
+      newStatus = MENU_STATUS.INACTIVE;
+      message = "Menu item deactivated successfully.";
+    }
+
+    if (action === MENU_AVAILABILITY_ACTIONS.RESUBMIT) {
+      if (menuItem.status !== MENU_STATUS.INACTIVE) {
+        return res.status(400).json({
+          success: false,
+          message: "Only inactive items can be resubmitted directly.",
+        });
+      }
+
+      const validation = validateMenuItem(menuItem);
+
+      if (!validation.isValid) {
+        return res.status(400).json({
+          success: false,
+          message: validation.message,
+        });
+      }
+
+      const vendor = await userCollection.findOne({
+        _id: ObjectId.isValid(vendorId) ? new ObjectId(vendorId) : vendorId,
+      });
+
+      if (!vendor || vendor.role !== "vendor" || vendor.isBlocked === true) {
+        return res.status(403).json({
+          success: false,
+          message: "Vendor access denied.",
+        });
+      }
+
+      const plan = getEffectiveSubscription(vendor);
+
+      if (plan === SUBSCRIPTION_PLANS.FREE) {
+        const usedSlots = await menuItemsCollection.countDocuments({
+          vendorId: vendorId,
+          status: {
+            $in: [
+              MENU_STATUS.PENDING,
+              MENU_STATUS.APPROVED,
+            ],
+          },
+        });
+
+        if (usedSlots >= FREE_MENU_ITEM_LIMIT) {
+          return res.status(403).json({
+            success: false,
+            message: "Free plan limit reached. Free up a slot or upgrade to Premium.",
+          });
+        }
+      }
+
+      newStatus = MENU_STATUS.PENDING;
+      message = "Menu item submitted for approval.";
+    }
+
+    const updatedFields = {
+        status: newStatus,
+        updatedAt: new Date(),
+    };
+
+    const result = await menuItemsCollection.updateOne(
+      {
+          ...query,
+          status: menuItem.status,
+          updatedAt: menuItem.updatedAt,
+      },
+      {
+          $set: updatedFields,
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(409).json({
+        success: false,
+        message: "Menu item changed. Please refresh and try again.",
+      });
+    }
+
+    return res.status(200).json({
+        success: true,
+        message: message,
+        data: {
+            ...menuItem,
+            ...updatedFields,
+        },
+    });
+
+  } catch (error) {
+    console.error(
+      "Update menu availability error:",
+      error
+    );
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update menu availability.",
+    });
+  }
+});
+
 app.delete("/menu-items/:id", verifyToken, verifyVendor, async (req, res) => {
   try {
     const id = req.params.id;
@@ -408,6 +599,357 @@ app.get("/vendors/me/subscription", verifyToken, verifyVendor, async (req, res) 
         success: false,
         message: "Failed to retrieve subscription.",
       });
+  }
+});
+
+app.get("/admin/menu-items", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const menuItems =
+      await menuItemsCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+    const itemsWithVendor =
+      await attachVendorInfo(
+        menuItems,
+        userCollection
+      );
+
+    return res.status(200).json({
+      success: true,
+      message: "Menu items retrieved successfully.",
+      data: itemsWithVendor,
+    });
+
+  } catch (error) {
+      console.error(
+        "Admin menu retrieval error:",
+        error
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve menu items.",
+        data: [],
+    });
+  }
+});
+
+app.get("/admin/menu-items/:id", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    const menuItem = await menuItemsCollection.findOne({
+      _id: new ObjectId(id),
+    });
+
+    if (!menuItem) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found.",
+      });
+    }
+
+    const [itemWithVendor] = await attachVendorInfo(
+      [menuItem],
+      userCollection
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Menu item retrieved successfully.",
+      data: itemWithVendor,
+    });
+
+  } catch (error) {
+      console.error("Admin single menu retrieval error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve menu item.",
+      });
+  }
+});
+
+app.patch("/admin/menu-items/:id/status", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    const { action, expectedUpdatedAt } = req.body || {};
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    if (action !== MENU_REVIEW_ACTIONS.APPROVE && action !== MENU_REVIEW_ACTIONS.REJECT) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid review action.",
+      });
+    }
+
+    if (typeof expectedUpdatedAt !== "string") {
+      return res.status(400).json({
+        success: false,
+        message: "Product review timestamp is required.",
+      });
+    }
+
+    const reviewedDate = new Date(expectedUpdatedAt);
+
+    if (!Number.isFinite(reviewedDate.getTime())) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid product review timestamp.",
+      });
+    }
+
+    const query = {_id: new ObjectId(id)};
+
+    const menuItem = await menuItemsCollection.findOne(query);
+
+    if (!menuItem) {
+      return res.status(404).json({
+        success: false,
+        message: "Menu item not found.",
+      });
+    }
+
+    if (menuItem.status !== MENU_STATUS.PENDING) {
+      return res.status(409).json({
+        success: false,
+        message: "Only pending menu items can be reviewed.",
+      });
+    }
+
+    if (new Date(menuItem.updatedAt).getTime() !== reviewedDate.getTime()) {
+      return res.status(409).json({
+        success: false,
+        message: "This menu item has changed. Refresh the product before reviewing it.",
+      });
+    }
+
+    if (action === MENU_REVIEW_ACTIONS.APPROVE) {
+      const validation = validateMenuItem(menuItem);
+
+      if (!validation.isValid) {
+        return res.status(400).json({
+          success: false,
+          message: validation.message,
+        });
+      }
+
+      const vendorId = menuItem.vendorId;
+
+      const vendor = await userCollection.findOne({
+        _id: ObjectId.isValid(vendorId)
+            ? new ObjectId(vendorId)
+            : vendorId,
+      });
+
+      if (!vendor || vendor.role !== "vendor" || vendor.isBlocked === true) {
+        return res.status(403).json({
+          success: false,
+          message: "Cannot approve a product belonging to an unavailable or blocked vendor.",
+        });
+      }
+    }
+
+    const newStatus =
+      action === MENU_REVIEW_ACTIONS.APPROVE
+          ? MENU_STATUS.APPROVED
+          : MENU_STATUS.REJECTED;
+
+    const updatedFields = {
+      status: newStatus,
+      updatedAt: new Date(),
+    };
+
+    const result = await menuItemsCollection.updateOne(
+      {
+        ...query,
+        status: MENU_STATUS.PENDING,
+        updatedAt: reviewedDate,
+      },
+      {
+        $set: updatedFields,
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(409).json({
+        success: false,
+        message: "Menu item changed. Refresh and try again.",
+      });
+    }
+
+    const [updatedItem] =
+      await attachVendorInfo(
+        [
+            {
+                ...menuItem,
+                ...updatedFields,
+            },
+        ],
+        userCollection
+      );
+
+    return res.status(200).json({
+      success: true,
+      message:
+        action === MENU_REVIEW_ACTIONS.APPROVE
+            ? "Menu item approved successfully."
+            : "Menu item rejected successfully.",
+      data: updatedItem,
+    });
+
+  } catch (error) {
+    console.error("Admin menu review error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to review menu item.",
+    });
+  }
+});
+
+app.get("/menu-items", async (req, res) => {
+  try {
+    const validation = validateMenuItemQuery(req.query);
+
+    if (!validation.isValid) {
+      return res.status(400).json({
+        success: false,
+        message: validation.message,
+        data: [],
+      });
+    }
+
+    const { search, category, location, sort} = validation.data;
+
+    const query = {status: MENU_STATUS.APPROVED};
+
+    if (search) {
+      query.itemName = {
+        $regex: escapeRegex(search),
+        $options: "i",
+      };
+    }
+
+    if (category !== "all") {
+        query.category = category;
+    }
+
+    if (location) {
+      query.location = {
+        $regex: escapeRegex(location),
+        $options: "i",
+      };
+    }
+
+    let sortOptions = {
+      createdAt: -1,
+      _id: -1,
+    };
+
+    if (sort === MENU_SORT_OPTIONS.PRICE_ASC) {
+      sortOptions = {
+        price: 1,
+        _id: 1,
+      };
+    }
+
+    if (sort === MENU_SORT_OPTIONS.PRICE_DESC) {
+      sortOptions = {
+        price: -1,
+        _id: 1,
+      };
+    }
+
+    const menuItems = await menuItemsCollection.find(query).sort(sortOptions).toArray();
+
+    const publicItems = await preparePublicMenuItems(
+      menuItems,
+      userCollection
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Public menu items retrieved successfully.",
+      data: publicItems,
+    });
+
+  } catch (error) {
+      console.error("Public menu retrieval error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve menu items.",
+        data: [],
+      });
+  }
+});
+
+// Get one approved public menu item
+app.get("/menu-items/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+      const menuItem = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+        status: MENU_STATUS.APPROVED,
+      });
+
+      if (!menuItem) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const [publicItem] = await preparePublicMenuItems(
+        [menuItem],
+        userCollection
+      );
+
+      if (!publicItem) {
+        return res.status(404).json({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Menu item retrieved successfully.",
+        data: publicItem,
+      });
+
+  } catch (error) {
+    console.error("Public menu item retrieval error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve menu item.",
+    });
   }
 });
 
