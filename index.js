@@ -12,6 +12,8 @@ import { attachVendorInfo } from "./utils/attachVendorInfo.js";
 import { validateMenuItemQuery } from "./utils/validateMenuItemQuery.js";
 import { escapeRegex } from "./utils/escapeRegex.js";
 import { preparePublicMenuItems } from "./utils/preparePublicMenuItems.js";
+import { ORDER_STATUS } from "./constants/order.js";
+import { validateOrder } from "./utils/validateOrder.js";
 
 const app = express();
 
@@ -38,6 +40,8 @@ const db = mongoClient.db("pizzahub");
 const userCollection = db.collection("user");
 
 const menuItemsCollection = db.collection("menuItems");
+
+const ordersCollection = db.collection("orders");
 
 const verifyAdmin = verifyRole(userCollection, "admin");
 
@@ -949,6 +953,151 @@ app.get("/menu-items/:id", async (req, res) => {
     return res.status(500).json({
       success: false,
       message: "Failed to retrieve menu item.",
+    });
+  }
+});
+
+app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const validation = validateOrder(req.body);
+
+    if (!validation.isValid) {
+      return res.status(400).json({
+        success: false,
+        message: validation.message,
+      });
+    }
+
+    const {menuItemId, deliveryDate, deliveryAddress, message} = validation.data;
+
+    const customerId = req.user.sub;
+
+    const customer = await userCollection.findOne(
+      {
+        _id: ObjectId.isValid(customerId)
+          ? new ObjectId(customerId)
+          : customerId,
+
+        role: "customer",
+
+        isBlocked: {
+          $ne: true,
+        },
+      },
+      {
+        projection: {
+          name: 1,
+          email: 1,
+        },
+      }
+    );
+
+    if (!customer) {
+      return res.status(403).json({
+        success: false,
+        message: "Customer account is unavailable.",
+      });
+    }
+
+    const menuItem =
+      await menuItemsCollection.findOne({
+        _id: new ObjectId(menuItemId),
+        status: MENU_STATUS.APPROVED,
+      });
+
+    if (!menuItem) {
+      return res.status(404).json({
+        success: false,
+        message: "This menu item is unavailable.",
+      });
+    }
+
+    if (typeof menuItem.price !== "number" || !Number.isFinite(menuItem.price) || menuItem.price <= 0) {
+      return res.status(409).json({
+        success: false,
+        message: "This menu item cannot currently be ordered.",
+      });
+    }
+
+    const vendor = await userCollection.findOne(
+      {
+        _id: ObjectId.isValid(menuItem.vendorId)
+          ? new ObjectId(menuItem.vendorId)
+          : menuItem.vendorId,
+
+        role: "vendor",
+
+        isBlocked: {
+          $ne: true,
+        },
+      },
+      {
+        projection: {
+          name: 1,
+          businessName: 1,
+        },
+      }
+    );
+
+    if (!vendor) {
+      return res.status(404).json({
+        success: false,
+        message: "This menu item is unavailable.",
+      });
+    }
+
+    const now = new Date();
+
+    const order = {
+      customerId,
+
+      vendorId: String(vendor._id),
+
+      menuItemId: String(menuItem._id),
+
+      product: {
+        itemName: menuItem.itemName,
+        category: menuItem.category,
+        price: menuItem.price,
+        image: menuItem.images?.[0] || null,
+      },
+
+      customer: {
+        name: customer.name,
+        email: customer.email,
+      },
+
+      vendor: {
+        displayName:
+          vendor.businessName?.trim() ||
+          vendor.name,
+      },
+
+      deliveryDate,
+      deliveryAddress,
+      message,
+      status: ORDER_STATUS.PENDING,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await ordersCollection.insertOne(order);
+
+    return res.status(201).json({
+      success: true,
+      message: "Order placed successfully.",
+      data: {
+        ...order,
+        _id: result.insertedId,
+      },
+    });
+
+  } catch (error) {
+    console.error("Order creation error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to place order.",
     });
   }
 });
