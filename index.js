@@ -905,7 +905,6 @@ app.get("/menu-items", async (req, res) => {
   }
 });
 
-// Get one approved public menu item
 app.get("/menu-items/:id", async (req, res) => {
   try {
     const id = req.params.id;
@@ -968,7 +967,7 @@ app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
       });
     }
 
-    const {menuItemId, deliveryDate, deliveryAddress, message} = validation.data;
+    const { menuItemId, deliveryDate, deliveryAddress, message, expectedPrice } = validation.data;
 
     const customerId = req.user.sub;
 
@@ -1016,6 +1015,13 @@ app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
       return res.status(409).json({
         success: false,
         message: "This menu item cannot currently be ordered.",
+      });
+    }
+
+    if (menuItem.price !== expectedPrice) {
+      return res.status(409).json({
+          success: false,
+          message: "The product price has changed. Please review the latest price before ordering.",
       });
     }
 
@@ -1100,6 +1106,29 @@ app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
       message: "Failed to place order.",
     });
   }
+});
+
+app.get("/orders/my-orders", verifyToken, verifyCustomer, async (req, res) => {
+    try {
+        const customerId = req.user.sub;
+        const orders = await ordersCollection
+            .find({ customerId })
+            .sort({ createdAt: -1, _id: -1 })
+            .toArray();
+
+        return res.status(200).json({
+            success: true,
+            message: "Customer orders retrieved successfully.",
+            data: orders,
+        });
+    } catch (error) {
+        console.error("Customer order retrieval error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve your orders.",
+            data: [],
+        });
+    }
 });
 
 app.get("/", (req, res) => {

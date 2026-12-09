@@ -8,12 +8,19 @@ export const validateOrder = (body) => {
         };
     }
 
-    const {menuItemId, deliveryDate, deliveryAddress, message = ""} = body;
+    const { menuItemId, deliveryDate, deliveryAddress, message = "", expectedPrice } = body;
 
     if (typeof menuItemId !== "string" || !ObjectId.isValid(menuItemId)) {
         return {
             isValid: false,
             message: "Invalid menu item ID.",
+        };
+    }
+
+    if (typeof expectedPrice !== "number" || !Number.isFinite(expectedPrice) || expectedPrice <= 0) {
+        return {
+            isValid: false,
+            message: "Invalid expected product price.",
         };
     }
 
@@ -65,6 +72,7 @@ export const validateOrder = (body) => {
             deliveryDate,
             deliveryAddress: deliveryAddress.trim(),
             message: message.trim(),
+            expectedPrice,
         },
     };
 };
