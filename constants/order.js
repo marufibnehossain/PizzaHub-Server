@@ -4,3 +4,8 @@ export const ORDER_STATUS = {
     REJECTED: "rejected",
     CANCELLED: "cancelled",
 };
+
+export const ORDER_REVIEW_ACTIONS = {
+    ACCEPT: "accept",
+    REJECT: "reject",
+};

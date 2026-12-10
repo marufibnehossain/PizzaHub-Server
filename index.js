@@ -12,7 +12,7 @@ import { attachVendorInfo } from "./utils/attachVendorInfo.js";
 import { validateMenuItemQuery } from "./utils/validateMenuItemQuery.js";
 import { escapeRegex } from "./utils/escapeRegex.js";
 import { preparePublicMenuItems } from "./utils/preparePublicMenuItems.js";
-import { ORDER_STATUS } from "./constants/order.js";
+import { ORDER_STATUS, ORDER_REVIEW_ACTIONS } from "./constants/order.js";
 import { validateOrder } from "./utils/validateOrder.js";
 
 const app = express();
@@ -1192,6 +1192,100 @@ app.patch("/orders/:id/cancel", verifyToken, verifyCustomer, async (req, res) =>
         return res.status(500).json({
             success: false,
             message: "Failed to cancel the order.",
+        });
+    }
+});
+
+app.get("/orders/vendor-orders", verifyToken, verifyVendor, async (req, res) => {
+  try {
+    const vendorId = req.user.sub;
+    const orders = await ordersCollection.find({ vendorId }).sort({ createdAt: -1, _id: -1 }).toArray();
+
+    return res.status(200).json({
+      success: true,
+      message: "Vendor orders retrieved successfully.",
+      data: orders,
+    });
+  } catch (error) {
+    console.error("Vendor order retrieval error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve received orders.",
+      data: [],
+    });
+  }
+});
+
+app.patch("/orders/:id/review", verifyToken, verifyVendor, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { action } = req.body || {};
+        const vendorId = req.user.sub;
+
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid order ID.",
+            });
+        }
+
+        if (!Object.values(ORDER_REVIEW_ACTIONS).includes(action)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid order review action.",
+            });
+        }
+
+        const orderFilter = {
+            _id: new ObjectId(id),
+            vendorId,
+        };
+
+        const order = await ordersCollection.findOne(orderFilter);
+
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: "Order not found.",
+            });
+        }
+
+        if (order.status !== ORDER_STATUS.PENDING) {
+            return res.status(409).json({
+                success: false,
+                message: "Only pending orders can be accepted or rejected.",
+            });
+        }
+
+        const status = action === ORDER_REVIEW_ACTIONS.ACCEPT ? ORDER_STATUS.ACCEPTED : ORDER_STATUS.REJECTED;
+        const updatedAt = new Date();
+
+        const result = await ordersCollection.updateOne(
+            { ...orderFilter, status: ORDER_STATUS.PENDING },
+            { $set: { status, updatedAt } }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(409).json({
+                success: false,
+                message: "The order has changed. Please refresh your orders and try again.",
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: `Order ${status} successfully.`,
+            data: {
+                ...order,
+                status,
+                updatedAt,
+            },
+        });
+    } catch (error) {
+        console.error("Vendor order review error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to update the order.",
         });
     }
 });
