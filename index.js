@@ -1131,6 +1131,71 @@ app.get("/orders/my-orders", verifyToken, verifyCustomer, async (req, res) => {
     }
 });
 
+app.patch("/orders/:id/cancel", verifyToken, verifyCustomer, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const customerId = req.user.sub;
+
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid order ID.",
+            });
+        }
+
+        const orderFilter = {
+            _id: new ObjectId(id),
+            customerId,
+        };
+
+        const order = await ordersCollection.findOne(orderFilter);
+
+        if (!order) {
+            return res.status(404).json({
+                success: false,
+                message: "Order not found.",
+            });
+        }
+
+        if (order.status !== ORDER_STATUS.PENDING) {
+            return res.status(409).json({
+                success: false,
+                message: "Only pending orders can be cancelled.",
+            });
+        }
+
+        const updatedAt = new Date();
+
+        const result = await ordersCollection.updateOne(
+            { ...orderFilter, status: ORDER_STATUS.PENDING },
+            { $set: { status: ORDER_STATUS.CANCELLED, updatedAt } }
+        );
+
+        if (result.matchedCount === 0) {
+            return res.status(409).json({
+                success: false,
+                message: "The order has changed. Please refresh your orders and try again.",
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Order cancelled successfully.",
+            data: {
+                ...order,
+                status: ORDER_STATUS.CANCELLED,
+                updatedAt,
+            },
+        });
+    } catch (error) {
+        console.error("Order cancellation error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to cancel the order.",
+        });
+    }
+});
+
 app.get("/", (req, res) => {
   res.send("PizzaHub Server is running!");
 });
