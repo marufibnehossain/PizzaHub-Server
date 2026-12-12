@@ -1,8 +1,10 @@
 import { ObjectId } from "mongodb";
 import { MENU_STATUS } from "../constants/menu.js";
 import { getEffectiveSubscription } from "./getEffectiveSubscription.js";
+import { SUBSCRIPTION_PLANS } from "../constants/subscription.js";
+import { getFreePlanVisibleItemIds } from "./getFreePlanVisibleItemIds.js";
 
-export const preparePublicMenuItems = async (menuItems, userCollection) => {
+export const preparePublicMenuItems = async (menuItems, userCollection, menuItemsCollection) => {
     if (menuItems.length === 0) {
         return [];
     }
@@ -19,27 +21,29 @@ export const preparePublicMenuItems = async (menuItems, userCollection) => {
             : id
     );
 
-    const vendors = await userCollection
-        .find(
-            {
-                _id: {
-                    $in: userIds,
-                },
-                role: "vendor",
-                isBlocked: {
-                    $ne: true,
-                },
+    const vendors = await userCollection.find(
+        {
+            _id: {
+                $in: userIds,
             },
-            {
-                projection: {
-                    name: 1,
-                    businessName: 1,
-                    subscriptionPlan: 1,
-                    subscriptionExpiresAt: 1,
-                },
-            }
-        )
-        .toArray();
+            role: "vendor",
+            isBlocked: {
+                $ne: true,
+            },
+        },
+        {
+            projection: {
+                name: 1,
+                businessName: 1,
+                subscriptionPlan: 1,
+                subscriptionExpiresAt: 1,
+            },
+        }
+    ).toArray();
+
+    const freeVendorIds = vendors.filter((vendor) => getEffectiveSubscription(vendor) === SUBSCRIPTION_PLANS.FREE).map((vendor) => String(vendor._id));
+    
+    const freePlanVisibleItemIds = await getFreePlanVisibleItemIds(freeVendorIds, menuItemsCollection);
 
     const publicItems = [];
 
@@ -57,6 +61,12 @@ export const preparePublicMenuItems = async (menuItems, userCollection) => {
             continue;
         }
 
+        const effectivePlan = getEffectiveSubscription(vendor);
+    
+        if (effectivePlan === SUBSCRIPTION_PLANS.FREE && !freePlanVisibleItemIds.has(String(item._id))) {
+            continue;
+        }
+
         publicItems.push({
             _id: item._id,
             vendorId: item.vendorId,
@@ -70,11 +80,8 @@ export const preparePublicMenuItems = async (menuItems, userCollection) => {
 
             vendor: {
                 id: String(vendor._id),
-                displayName:
-                    vendor.businessName?.trim() ||
-                    vendor.name,
-                subscriptionPlan:
-                    getEffectiveSubscription(vendor),
+                displayName: vendor.businessName?.trim() || vendor.name,
+                subscriptionPlan: effectivePlan,
             },
         });
     }

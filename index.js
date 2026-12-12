@@ -6,7 +6,7 @@ import { verifyToken } from "./middlewares/verifyToken.js";
 import { verifyRole } from "./middlewares/verifyRole.js";
 import { MENU_STATUS, MENU_AVAILABILITY_ACTIONS, MENU_REVIEW_ACTIONS, MENU_SORT_OPTIONS } from "./constants/menu.js";
 import { validateMenuItem } from "./utils/validateMenuItem.js";
-import { SUBSCRIPTION_PLANS, FREE_MENU_ITEM_LIMIT } from "./constants/subscription.js";
+import { SUBSCRIPTION_PLANS, FREE_MENU_ITEM_LIMIT, PREMIUM_SUBSCRIPTION } from "./constants/subscription.js";
 import { getEffectiveSubscription } from "./utils/getEffectiveSubscription.js";
 import { attachVendorInfo } from "./utils/attachVendorInfo.js";
 import { validateMenuItemQuery } from "./utils/validateMenuItemQuery.js";
@@ -14,6 +14,8 @@ import { escapeRegex } from "./utils/escapeRegex.js";
 import { preparePublicMenuItems } from "./utils/preparePublicMenuItems.js";
 import { ORDER_STATUS, ORDER_REVIEW_ACTIONS } from "./constants/order.js";
 import { validateOrder } from "./utils/validateOrder.js";
+import { stripe } from "./utils/stripe.js";
+import { stripeWebhook } from "./handlers/stripeWebhook.js";
 
 const app = express();
 
@@ -25,7 +27,7 @@ app.use(
       credentials: true
   })
 );
-app.use(express.json());
+// app.use(express.json());
 
 export async function connectToMongoDB() {
   await client.connect();
@@ -42,6 +44,14 @@ const userCollection = db.collection("user");
 const menuItemsCollection = db.collection("menuItems");
 
 const ordersCollection = db.collection("orders");
+
+const transactionsCollection = db.collection("transactions");
+
+await transactionsCollection.createIndex({ stripeSessionId: 1 }, { unique: true });
+
+app.post("/webhooks/stripe", express.raw({ type: "application/json" }), stripeWebhook(mongoClient, userCollection, transactionsCollection));
+
+app.use(express.json());
 
 const verifyAdmin = verifyRole(userCollection, "admin");
 
@@ -594,6 +604,11 @@ app.get("/vendors/me/subscription", verifyToken, verifyVendor, async (req, res) 
         maxItems,
         remainingSlots,
         expiresAt: isPremium ? vendor.subscriptionExpiresAt : null,
+        premiumOffer: {
+          priceCents: PREMIUM_SUBSCRIPTION.PRICE_CENTS,
+          currency: PREMIUM_SUBSCRIPTION.CURRENCY,
+          durationDays: PREMIUM_SUBSCRIPTION.DURATION_DAYS,
+        },
       },
     });
   } catch (error) {
@@ -604,6 +619,113 @@ app.get("/vendors/me/subscription", verifyToken, verifyVendor, async (req, res) 
         message: "Failed to retrieve subscription.",
       });
   }
+});
+
+app.post("/subscriptions/checkout", verifyToken, verifyVendor, async (req, res) => {
+    try {
+        const vendorId = req.user.sub;
+        const vendor = await userCollection.findOne({
+            _id: ObjectId.isValid(vendorId) ? new ObjectId(vendorId) : vendorId,
+            role: "vendor",
+            isBlocked: { $ne: true },
+        });
+
+        if (!vendor) {
+            return res.status(403).json({
+                success: false,
+                message: "Vendor account is unavailable.",
+            });
+        }
+
+        if (getEffectiveSubscription(vendor) === SUBSCRIPTION_PLANS.PREMIUM) {
+            return res.status(409).json({
+                success: false,
+                message: "You already have an active Premium subscription.",
+            });
+        }
+
+        const { PRICE_CENTS, CURRENCY, DURATION_DAYS } = PREMIUM_SUBSCRIPTION;
+
+        if (!Number.isSafeInteger(PRICE_CENTS) || PRICE_CENTS < 50 || !Number.isSafeInteger(DURATION_DAYS) || DURATION_DAYS <= 0 || DURATION_DAYS > 365) {
+          return res.status(500).json({
+            success: false,
+            message: "Premium subscription configuration is invalid.",
+          });
+        }
+
+        const clientUrl = process.env.CLIENT_URL.replace(/\/+$/, "");
+
+        const session = await stripe.checkout.sessions.create({
+            mode: "payment",
+            allowed_payment_method_types: ["card"],
+            adaptive_pricing: { enabled: false },
+            customer_email: vendor.email,
+            client_reference_id: vendorId,
+            line_items: [
+                {
+                    price_data: {
+                        currency: CURRENCY,
+                        product_data: {
+                            name: "PizzaHub Premium",
+                            description: `${DURATION_DAYS} days of Premium vendor access`,
+                        },
+                        unit_amount: PRICE_CENTS,
+                    },
+                    quantity: 1,
+                },
+            ],
+            metadata: {
+                application: "pizzahub",
+                vendorId,
+                plan: SUBSCRIPTION_PLANS.PREMIUM,
+                durationDays: String(DURATION_DAYS),
+                expectedAmount: String(PRICE_CENTS),
+                currency: CURRENCY,
+            },
+            success_url: `${clientUrl}/dashboard/vendor/subscription?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+            cancel_url: `${clientUrl}/dashboard/vendor/subscription?payment=cancelled`,
+        });
+
+        if (!session.url) {
+            return res.status(502).json({
+                success: false,
+                message: "Unable to retrieve the Stripe checkout URL.",
+            });
+        }
+
+        return res.status(201).json({
+            success: true,
+            message: "Checkout session created successfully.",
+            data: {
+                sessionId: session.id,
+                checkoutUrl: session.url,
+            },
+        });
+    } catch (error) {
+        console.error("Subscription checkout error:", error.message);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to create the checkout session.",
+        });
+    }
+});
+
+app.get("/subscriptions/payment-status", verifyToken, verifyVendor, async (req, res) => {
+    try {
+        const vendorId = req.user.sub;
+        const sessionId = req.query.sessionId;
+        if (typeof sessionId !== "string" || !sessionId.startsWith("cs_test_") || sessionId.length > 255) {
+            return res.status(400).json({ success: false, message: "Invalid checkout session ID." });
+        }
+        const transaction = await transactionsCollection.findOne({ vendorId, stripeSessionId: sessionId, plan: SUBSCRIPTION_PLANS.PREMIUM, status: "paid" }, { projection: { stripeSessionId: 1, amount: 1, currency: 1, durationDays: 1, subscriptionExpiresAt: 1 } });
+        if (!transaction) {
+            return res.status(200).json({ success: true, message: "Payment fulfillment has not been confirmed.", data: { status: "pending", transaction: null } });
+        }
+        return res.status(200).json({ success: true, message: "Payment verified successfully.", data: { status: "confirmed", transaction } });
+    } catch (error) {
+        console.error("Subscription payment status error:", error.message);
+        return res.status(500).json({ success: false, message: "Unable to verify payment status." });
+    }
 });
 
 app.get("/admin/menu-items", verifyToken, verifyAdmin, async (req, res) => {
@@ -885,7 +1007,8 @@ app.get("/menu-items", async (req, res) => {
 
     const publicItems = await preparePublicMenuItems(
       menuItems,
-      userCollection
+      userCollection,
+      menuItemsCollection
     );
 
     return res.status(200).json({
@@ -930,7 +1053,8 @@ app.get("/menu-items/:id", async (req, res) => {
 
       const [publicItem] = await preparePublicMenuItems(
         [menuItem],
-        userCollection
+        userCollection,
+        menuItemsCollection
       );
 
       if (!publicItem) {
@@ -1009,6 +1133,12 @@ app.post("/orders", verifyToken, verifyCustomer, async (req, res) => {
         success: false,
         message: "This menu item is unavailable.",
       });
+    }
+
+    const availableItems = await preparePublicMenuItems([menuItem], userCollection, menuItemsCollection);
+    
+    if (availableItems.length === 0) {
+        return res.status(404).json({ success: false, message: "This product is no longer available for ordering." });
     }
 
     if (typeof menuItem.price !== "number" || !Number.isFinite(menuItem.price) || menuItem.price <= 0) {
