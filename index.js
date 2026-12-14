@@ -16,6 +16,7 @@ import { ORDER_STATUS, ORDER_REVIEW_ACTIONS } from "./constants/order.js";
 import { validateOrder } from "./utils/validateOrder.js";
 import { stripe } from "./utils/stripe.js";
 import { stripeWebhook } from "./handlers/stripeWebhook.js";
+import { validateProfile } from "./utils/validateProfile.js";
 
 const app = express();
 
@@ -619,6 +620,70 @@ app.get("/vendors/me/subscription", verifyToken, verifyVendor, async (req, res) 
         message: "Failed to retrieve subscription.",
       });
   }
+});
+
+const verifyProfileUser = verifyRole(userCollection, "customer", "vendor", "admin");
+
+app.get("/users/me/profile", verifyToken, verifyProfileUser, async (req, res) => {
+    try {
+        const userId = req.user.sub;
+        const user = await userCollection.findOne(
+            { _id: ObjectId.isValid(userId) ? new ObjectId(userId) : userId },
+            { projection: { name: 1, email: 1, image: 1, role: 1, businessName: 1, subscriptionPlan: 1, subscriptionExpiresAt: 1, createdAt: 1 } }
+        );
+        if (!user) {
+            return res.status(404).json({ success: false, message: "User profile not found." });
+        }
+        const plan = user.role === "vendor" ? getEffectiveSubscription(user) : null;
+        const profile = {
+            _id: String(user._id),
+            name: user.name,
+            email: user.email,
+            image: user.image || null,
+            role: user.role,
+            businessName: user.role === "vendor" ? user.businessName || "" : null,
+            subscriptionPlan: plan,
+            subscriptionExpiresAt: plan === SUBSCRIPTION_PLANS.PREMIUM ? user.subscriptionExpiresAt : null,
+            createdAt: user.createdAt,
+        };
+        return res.status(200).json({ success: true, message: "Profile retrieved successfully.", data: profile });
+    } catch (error) {
+        console.error("Profile retrieval error:", error);
+        return res.status(500).json({ success: false, message: "Failed to retrieve profile." });
+    }
+});
+
+app.patch("/users/me/profile", verifyToken, verifyProfileUser, async (req, res) => {
+    try {
+        const userId = req.user.sub;
+        const userFilter = { _id: ObjectId.isValid(userId) ? new ObjectId(userId) : userId };
+        const user = await userCollection.findOne(userFilter, { projection: { role: 1, isBlocked: 1 } });
+        if (!user || user.isBlocked === true) {
+            return res.status(403).json({ success: false, message: "Your account is unavailable." });
+        }
+        const validationError = validateProfile(req.body, user.role);
+        if (validationError) {
+            return res.status(400).json({ success: false, message: validationError });
+        }
+        const updates = { name: req.body.name.trim(), updatedAt: new Date() };
+        if (req.body.image !== undefined) {
+            updates.image = req.body.image;
+        }
+        if (user.role === "vendor" && req.body.businessName !== undefined) {
+            updates.businessName = req.body.businessName.trim();
+        }
+        const result = await userCollection.updateOne(
+            { ...userFilter, role: user.role, isBlocked: { $ne: true } },
+            { $set: updates }
+        );
+        if (result.matchedCount !== 1) {
+            return res.status(409).json({ success: false, message: "Your account has changed. Please refresh and try again." });
+        }
+        return res.status(200).json({ success: true, message: "Profile updated successfully." });
+    } catch (error) {
+        console.error("Profile update error:", error);
+        return res.status(500).json({ success: false, message: "Failed to update profile." });
+    }
 });
 
 app.get("/admin/dashboard/stats", verifyToken, verifyAdmin, async (req, res) => {
