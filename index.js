@@ -84,6 +84,20 @@ app.get("/test-customer", verifyToken, verifyCustomer, (req, res) => {
   });
 });
 
+app.get("/menu-items/featured", async (req, res) => {
+    try {
+        const menuItems = await menuItemsCollection.find({ status: MENU_STATUS.APPROVED }).sort({ createdAt: -1, _id: -1 }).toArray();
+        const publicItems = await preparePublicMenuItems(menuItems, userCollection, menuItemsCollection);
+        const premiumItems = publicItems.filter((item) => item.vendor.subscriptionPlan === SUBSCRIPTION_PLANS.PREMIUM);
+        const freeItems = publicItems.filter((item) => item.vendor.subscriptionPlan === SUBSCRIPTION_PLANS.FREE);
+        const featuredItems = [...premiumItems, ...freeItems].slice(0, 8);
+        return res.status(200).json({ success: true, message: "Featured menu items retrieved successfully.", data: featuredItems });
+    } catch (error) {
+        console.error("Featured menu retrieval error:", error);
+        return res.status(500).json({ success: false, message: "Failed to retrieve featured menu items." });
+    }
+});
+
 app.post("/menu-items", verifyToken, verifyVendor, async (req, res) => {
   try {
     const validation = validateMenuItem(req.body);
