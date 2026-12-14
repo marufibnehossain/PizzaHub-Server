@@ -621,6 +621,103 @@ app.get("/vendors/me/subscription", verifyToken, verifyVendor, async (req, res) 
   }
 });
 
+app.get("/admin/transactions", verifyToken, verifyAdmin, async (req, res) => {
+    try {
+        const transactions = await transactionsCollection.find(
+            { status: "paid", plan: SUBSCRIPTION_PLANS.PREMIUM, currency: "usd" },
+            { projection: { vendorId: 1, vendorName: 1, vendorEmail: 1, stripeSessionId: 1, paymentIntentId: 1, plan: 1, amount: 1, currency: 1, status: 1, durationDays: 1, subscriptionStartsAt: 1, subscriptionExpiresAt: 1, createdAt: 1 } }
+        ).sort({ createdAt: -1, _id: -1 }).toArray();
+        return res.status(200).json({ success: true, message: "Transactions retrieved successfully.", data: transactions });
+    } catch (error) {
+        console.error("Admin transaction retrieval error:", error);
+        return res.status(500).json({ success: false, message: "Failed to retrieve transactions." });
+    }
+});
+
+app.get("/admin/users", verifyToken, verifyAdmin, async (req, res) => {
+  try {
+    const users = await userCollection.find({}, {
+      projection: {
+        name: 1,
+        email: 1,
+        image: 1,
+        role: 1,
+        isBlocked: 1,
+        businessName: 1,
+        subscriptionPlan: 1,
+        subscriptionExpiresAt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    }).sort({ createdAt: -1, _id: -1 }).toArray();
+    const adminUsers = users.map((user) => ({
+      ...user,
+      isBlocked: user.isBlocked === true,
+      subscriptionPlan: user.role === "vendor" ? getEffectiveSubscription(user) : null,
+      subscriptionExpiresAt: user.role === "vendor" && getEffectiveSubscription(user) === SUBSCRIPTION_PLANS.PREMIUM ? user.subscriptionExpiresAt : null,
+    }));
+    return res.status(200).json({ success: true, message: "Users retrieved successfully.", data: adminUsers });
+  } catch (error) {
+    console.error("Admin user retrieval error:", error);
+    return res.status(500).json({ success: false, message: "Failed to retrieve users." });
+  }
+});
+
+app.patch("/admin/users/:id/role", verifyToken, verifyAdmin, async (req, res) => {
+    try {
+        const id = req.params.id;
+        const { role } = req.body || {};
+        if (!ObjectId.isValid(id)) {
+            return res.status(400).json({ success: false, message: "Invalid user ID." });
+        }
+        if (role !== "customer" && role !== "vendor") {
+            return res.status(400).json({ success: false, message: "Invalid role. Only Customer and Vendor roles are permitted." });
+        }
+        if (id === req.user.sub) {
+            return res.status(403).json({ success: false, message: "You cannot change your own role." });
+        }
+        const user = await userCollection.findOne({ _id: new ObjectId(id) });
+        if (!user) {
+            return res.status(404).json({ success: false, message: "User not found." });
+        }
+        if (user.role !== "customer" && user.role !== "vendor") {
+            return res.status(403).json({ success: false, message: "This account's role cannot be modified." });
+        }
+        if (user.role === role) {
+            return res.status(200).json({ success: true, message: "The user already has this role.", data: { _id: user._id, role: user.role } });
+        }
+        if (user.role === "customer") {
+            const existingOrder = await ordersCollection.findOne({ customerId: String(user._id) }, { projection: { _id: 1 } });
+            if (existingOrder) {
+                return res.status(409).json({ success: false, message: "This Customer has existing orders and cannot change roles." });
+            }
+        }
+        if (user.role === "vendor") {
+            if (getEffectiveSubscription(user) === SUBSCRIPTION_PLANS.PREMIUM) {
+                return res.status(409).json({ success: false, message: "This Vendor has an active Premium subscription." });
+            }
+            const existingMenuItem = await menuItemsCollection.findOne({ vendorId: String(user._id) }, { projection: { _id: 1 } });
+            const existingOrder = await ordersCollection.findOne({ vendorId: String(user._id) }, { projection: { _id: 1 } });
+            const existingTransaction = await transactionsCollection.findOne({ vendorId: String(user._id) }, { projection: { _id: 1 } });
+            if (existingMenuItem || existingOrder || existingTransaction) {
+                return res.status(409).json({ success: false, message: "This Vendor has existing business records and cannot change roles." });
+            }
+        }
+        const now = new Date();
+        const update = role === "vendor"
+            ? { $set: { role, subscriptionPlan: SUBSCRIPTION_PLANS.FREE, updatedAt: now }, $unset: { subscriptionExpiresAt: "" } }
+            : { $set: { role, updatedAt: now }, $unset: { subscriptionPlan: "", subscriptionExpiresAt: "", businessName: "" } };
+        const result = await userCollection.updateOne({ _id: user._id, role: user.role }, update);
+        if (result.matchedCount !== 1) {
+            return res.status(409).json({ success: false, message: "The user's role has changed. Please refresh and try again." });
+        }
+        return res.status(200).json({ success: true, message: "User role updated successfully.", data: { _id: user._id, role } });
+    } catch (error) {
+        console.error("Admin user role update error:", error);
+        return res.status(500).json({ success: false, message: "Failed to update user role." });
+    }
+});
+
 app.post("/subscriptions/checkout", verifyToken, verifyVendor, async (req, res) => {
     try {
         const vendorId = req.user.sub;
