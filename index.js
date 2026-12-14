@@ -621,6 +621,49 @@ app.get("/vendors/me/subscription", verifyToken, verifyVendor, async (req, res) 
   }
 });
 
+app.get("/admin/dashboard/stats", verifyToken, verifyAdmin, async (req, res) => {
+    try {
+        const [users, menuItems, orders, transactions] = await Promise.all([
+            userCollection.find({}, { projection: { role: 1, isBlocked: 1 } }).toArray(),
+            menuItemsCollection.find({}, { projection: { status: 1 } }).toArray(),
+            ordersCollection.find({}, { projection: { status: 1 } }).toArray(),
+            transactionsCollection.find({ status: "paid", plan: SUBSCRIPTION_PLANS.PREMIUM, currency: "usd" }, { projection: { amount: 1 } }).toArray(),
+        ]);
+        const statistics = {
+            users: {
+                total: users.length,
+                customers: users.filter((user) => user.role === "customer").length,
+                vendors: users.filter((user) => user.role === "vendor").length,
+                admins: users.filter((user) => user.role === "admin").length,
+                blocked: users.filter((user) => user.isBlocked === true).length,
+            },
+            menuItems: {
+                total: menuItems.length,
+                pending: menuItems.filter((item) => item.status === MENU_STATUS.PENDING).length,
+                approved: menuItems.filter((item) => item.status === MENU_STATUS.APPROVED).length,
+                rejected: menuItems.filter((item) => item.status === MENU_STATUS.REJECTED).length,
+                inactive: menuItems.filter((item) => item.status === MENU_STATUS.INACTIVE).length,
+            },
+            orders: {
+                total: orders.length,
+                pending: orders.filter((order) => order.status === ORDER_STATUS.PENDING).length,
+                accepted: orders.filter((order) => order.status === ORDER_STATUS.ACCEPTED).length,
+                rejected: orders.filter((order) => order.status === ORDER_STATUS.REJECTED).length,
+                cancelled: orders.filter((order) => order.status === ORDER_STATUS.CANCELLED).length,
+            },
+            payments: {
+                totalTransactions: transactions.length,
+                totalRevenue: transactions.reduce((total, transaction) => total + transaction.amount, 0),
+                currency: "usd",
+            },
+        };
+        return res.status(200).json({ success: true, message: "Dashboard statistics retrieved successfully.", data: statistics });
+    } catch (error) {
+        console.error("Admin dashboard statistics error:", error);
+        return res.status(500).json({ success: false, message: "Failed to retrieve dashboard statistics." });
+    }
+});
+
 app.get("/admin/transactions", verifyToken, verifyAdmin, async (req, res) => {
     try {
         const transactions = await transactionsCollection.find(
