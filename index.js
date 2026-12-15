@@ -1621,6 +1621,15 @@ app.get("/", (req, res) => {
 
 const port = process.env.PORT || 5000;
 
+app.get("/health", async (req, res) => {
+    try {
+        await db.command({ ping: 1 });
+        return res.status(200).json({ success: true, message: "PizzaHub API is healthy." });
+    } catch {
+        return res.status(503).json({ success: false, message: "Database connection is unavailable." });
+    }
+});
+
 app.use((req, res) => {
     return res.status(404).json({ success: false, message: "The requested API endpoint was not found." });
 });
@@ -1633,6 +1642,6 @@ app.use((error, req, res, next) => {
     return res.status(500).json({ success: false, message: "An unexpected server error occurred." });
 });
 
-app.listen(port, () => {
+app.listen(port, "0.0.0.0", () => {
   console.log(`Server is running on port ${port}`);
 });
